@@ -17,6 +17,10 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Image Processing",
 ]
 
+[project.urls]
+Repository = "https://github.com/izukuNguyen9/pyjunoproc"
+Issues = "https://github.com/izukuNguyen9/pyjunoproc/issues"
+
 [project.optional-dependencies]
 fast = ["numba"]          # optional accelerator for the splat accumulation
 

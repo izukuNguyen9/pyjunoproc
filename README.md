@@ -11,9 +11,11 @@ registration steps, mosaics, map grids and a view for long exposures of moons.
 
 ## Installation
 
-You need Python 3.9 or newer. From the project folder:
+You need Python 3.9 or newer.
 
 ```bash
+git clone https://github.com/izukuNguyen9/pyjunoproc.git
+cd pyjunoproc
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e .
@@ -112,9 +114,10 @@ print(result.info["warnings"])
 
 ## Google Colab
 
-A free CPU runtime is enough. Upload the project folder and the two zip files of an image to `/content`, then:
+A free CPU runtime is enough. Upload the two zip files of an image to `/content/data`, then:
 
 ```
+!git clone https://github.com/izukuNguyen9/pyjunoproc.git /content/pyjunoproc
 !pip install -q -e "/content/pyjunoproc[fast]"
 !unzip -q -o "/content/data/*.zip" -d /content/data
 !pyjunoproc process -v --search-dir /content/data -o /content/out
@@ -122,7 +125,7 @@ A free CPU runtime is enough. Upload the project folder and the two zip files of
 
 ## Something wrong? Open an issue
 
-If a run fails or a picture looks wrong, please open an issue on this repository's **Issues** tab. It helps a lot to include:
+If a run fails or a picture looks wrong, please [open an issue](https://github.com/izukuNguyen9/pyjunoproc/issues). It helps a lot to include:
 
 * the image ID, for example `JNCE_2024165_62C00103_V01`
 * the command you ran
