@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyjunoproc"
+version = "0.9.21"
+description = "JunoCam image processing: a Python port of kmgill/junocam_processing, with a command-line tool"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = ["numpy", "scipy", "pillow", "opencv-python-headless", "spiceypy"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+
+[project.optional-dependencies]
+fast = ["numba"]          # optional accelerator for the splat accumulation
+
+[project.scripts]
+pyjunoproc = "pyjunoproc.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pyjunoproc = ["data/*"]
