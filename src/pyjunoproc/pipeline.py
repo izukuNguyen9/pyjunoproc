@@ -22,6 +22,7 @@ class Result:
     linear: np.ndarray         # (3,H,W) float, [R,G,B], before stretching
     coverage: np.ndarray       # (H,W) bool
     info: dict
+    bands: tuple = None        # mosaic -a: (linear, (3,H,W) bool), every channel with its own coverage
 
 
 def load_raw(path):
@@ -431,12 +432,23 @@ def process_image(raw_path, meta_path, cfg=None, pointing=None, out_path=None, g
                          f"its colour channels may be offset (planet parallax)")
         else:
             log("moons: none found")
+    bands = None
     if cfg.require_all_channels and geo is not None:
         # a map has no planet outline: keep only the pixels that carry real data in all three channels, and repair nothing
-        from .framing import all_channel_mask
+        import cv2
+        from .framing import all_channel_mask, channel_masks
         wts = wx.get("weights")
         if wts is not None:
-            keep, nblank = all_channel_mask(wts, cfg.weight_min, 1 if cfg.all_data else max(cfg.edge_trim_px, 2))   # a map's swath edges need 2 px
+            if cfg.all_data:
+                from .geometry import ALL_WEIGHT_MIN
+                wmin = min(cfg.weight_min, ALL_WEIGHT_MIN)
+            else:
+                wmin = cfg.weight_min
+            if cfg.all_data and grid is not None:          # mosaic -a: another image may hold the channel this one lacks here
+                ch = channel_masks(wts, wmin)
+                ch = np.stack([cv2.erode(c.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0 for c in ch])
+                bands = (np.asarray(linear * ch, np.float32), ch)
+            keep, nblank = all_channel_mask(wts, wmin, 1 if cfg.all_data else max(cfg.edge_trim_px, 2))   # a map's swath edges need 2 px
             linear = linear * keep[None]
             cov = cov & keep
             log(f"  [MAP] {nblank} px without data in all three channels removed")
@@ -558,4 +570,4 @@ def process_image(raw_path, meta_path, cfg=None, pointing=None, out_path=None, g
     lap("stretch+write")
     info["timing"] = dict(tm, total=round(_time.time() - T0, 1))
     log("timing (s): " + " | ".join(f"{k} {v}" for k, v in info["timing"].items()))
-    return Result(img, linear, cov, info)
+    return Result(img, linear, cov, info, bands)
