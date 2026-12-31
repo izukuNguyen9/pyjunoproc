@@ -142,8 +142,9 @@ def ray_ellipsoid(o, d, radii):
 
 MAP_MAX_STRETCH = 6.0          # a camera pixel may cover up to this many times its size at the sub-point in a map; data stretched more (limb, polar smear) are dropped
 MAP_DENSE_LIMIT = 1.7           # ... but at a coarse map scale at least this many map pixels between neighbouring samples are accepted
-ALL_MIN_COS = 0.03              # mosaic -a: data up to about 88 degrees from the vertical ...
-ALL_MAX_STRETCH = 30.0          # ... and stretched up to this many times are used too (smeared, weighted low)
+ALL_MIN_COS = 0.0               # mosaic -a: data right up to the horizon ...
+ALL_MAX_STRETCH = 60.0          # ... stretched up to this many times (smeared, weighted low; render time grows with it) ...
+ALL_WEIGHT_MIN = 0.003          # ... and kept even where spread thin: smeared data carry little accumulated weight per pixel
 MAP_MIN_COS_EMISSION = 0.15     # a map uses only data seen less than about 81 degrees from the local vertical
 POLAR_LAT = 60.0                # a map turns into a polar stereographic one when most of its data lie poleward of this latitude
 POLAR_SHARE = 0.5

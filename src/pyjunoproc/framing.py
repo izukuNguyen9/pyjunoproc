@@ -113,17 +113,23 @@ def auto_frame(strips, ets, pointing, r_out, cfg, render, lens_cls, log, md_raw,
     return fov, info
 
 
+def channel_masks(weights, weight_min=0.3):
+    """(3,H,W) bool: where each channel on its own has real data (accumulated weight above `weight_min` x its normal weight)."""
+    w = np.asarray(weights, np.float32)
+    out = np.zeros(w.shape, bool)
+    for c in range(3):
+        pos = w[c][w[c] > 0]
+        out[c] = w[c] > weight_min * (float(np.median(pos)) if pos.size else 1.0)
+    return out
+
+
 def all_channel_mask(weights, weight_min=0.3, trim_px=1):
     """All-channel mask: a pixel is kept only where ALL THREE channels have real data (accumulated weight above
     `weight_min` x that channel's normal weight). Pixels where one channel is missing/weak (swath edge, limb, framelet ends) show a coloured
     fringe or dashes when shown; here they are set to black. `trim_px` additionally erodes the kept area to hide the one-pixel
     colour rim of the partially covered edge. Returns (bool mask, number of pixels blanked among those with any data)."""
     w = np.asarray(weights, np.float32)
-    ok = np.ones(w.shape[1:], bool)
-    for c in range(3):
-        pos = w[c][w[c] > 0]
-        ref = float(np.median(pos)) if pos.size else 1.0
-        ok &= w[c] > weight_min * ref
+    ok = channel_masks(w, weight_min).all(axis=0)
     anyd = (w > 0).any(axis=0)
     if trim_px > 0:
         ok = cv2.erode(ok.astype(np.uint8), np.ones((2 * trim_px + 1, 2 * trim_px + 1), np.uint8)) > 0
