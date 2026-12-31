@@ -16,7 +16,6 @@ from .framing import tidy_outline
 from ._blur import extend_valid, enlarge
 from .pipeline import process_image, stretch
 
-ALL_LONG_PX = 7200             # mosaic -a: longest canvas side before the map scale is made coarser
 OVERLAP_MIN_PX = 1500          # smallest overlap used to match brightness
 SHIFT_MIN_PX = 4000            # smallest overlap used to measure a shift
 SHIFT_APPLY_PX = 0.4           # a shift smaller than this (map pixels) is left alone
@@ -248,6 +247,33 @@ def multiband_blend(lins, covs, ws, levels=None):
     return np.ascontiguousarray(linear, np.float32), cov
 
 
+def blend_bands(bands, scales, shifts, fields, cosems, escale, min_cos):
+    """Blend each colour channel over the images that hold it, whether or not they hold the other two, then keep the pixels where all
+    three channels were found. `bands` = per image (linear (3,H,W), coverage (3,H,W)), before the brightness factors and the shift."""
+    n = len(bands)
+    out, cov = [], None
+    for c in range(3):
+        lins, covs, ws = [], [], []
+        for i in range(n):
+            lin, own = bands[i][0][c] * scales[i][c], bands[i][1][c]
+            if np.abs(shifts[i]).max() > 1e-3:
+                lin = _shift_linear(lin[None], own, shifts[i])[0]
+                own = _shift_image(own.astype(np.uint8), shifts[i], cv2.INTER_NEAREST) > 0
+            if fields[i] is not None:
+                lin = lin * fields[i]
+            lins.append(np.repeat((lin * own)[None], 3, axis=0).astype(np.float32)); covs.append(own)
+        levels = [cv2.GaussianBlur(l[0], (0, 0), 3.0) / (scales[i][c] * (fields[i] if fields[i] is not None else 1.0))
+                  for i, l in enumerate(lins)]
+        ref = max(float(np.percentile(l[k], 99)) if k.any() else 0.0 for l, k in zip(levels, covs))
+        for i in range(n):
+            w = _weights(covs[i], cosems[i], min_cos)
+            ws.append(w * signal_weight(levels[i], ref, float(escale[i])) if ref > 0 else w)
+        lin, got = multiband_blend(lins, covs, ws)
+        out.append(lin[0])
+        cov = got if cov is None else cov & got
+    return np.stack(out) * cov[None], cov
+
+
 def _highpass(lum):
     return (cv2.GaussianBlur(lum, (0, 0), 1.5) - cv2.GaussianBlur(lum, (0, 0), 10.0)).astype(np.float32)
 
@@ -386,23 +412,16 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
             log(f"mosaic: polar stereographic projection, {'north' if common['pole'] > 0 else 'south'} pole (most of the data lie poleward of "
                 f"{POLAR_LAT:.0f} deg), reference longitude {common['lon0']:.1f} deg")
         grid, note = plan_grid(plans, max(cfg.width, cfg.height))
-        if cfg.all_data:                             # same map scale as without -a, over the area of everything the images hold
-            std = [process_image(r, m, _replace(quiet, all_data=False), pointing=pointings[used_k[i]] if pointings else None,
-                                 plan_only=True, proj=common) for i, (r, m) in enumerate(used)]
-            degs = [p["deg_px"] for p in std if p["deg_px"] is not None]
-            if degs:
-                deg = float(np.median(degs))
-                grid, note = plan_grid([dict(p, deg_px=deg) for p in plans], max(ALL_LONG_PX, cfg.width, cfg.height))
         if note:
             warn(note)
         log(f"mosaic: grid {grid['w']}x{grid['h']} px, {grid['deg_px']:.4f} deg/px")
         vw = None
 
-    lins, covs, cosems, exposures, views, infos = [], [], [], [], [], []
+    lins, covs, cosems, exposures, views, infos, bands = [], [], [], [], [], [], []
     for k, (raw, meta) in enumerate(used):
         log(f"mosaic: image {k + 1}/{len(used)}: {raw}")
         res = process_image(raw, meta, _replace(cfg, grid=False), pointing=pointings[used_k[k]] if pointings else None, grid=grid, view=vw)
-        lins.append(res.linear.astype(np.float32)); covs.append(res.coverage.copy()); infos.append(res.info)
+        lins.append(res.linear.astype(np.float32)); covs.append(res.coverage.copy()); infos.append(res.info); bands.append(res.bands)
         if view:
             # a fisheye frame marks as covered also the ends of the scan, where only one or two colour channels exist (the three colours are
             # exposed at different times); those pixels are one third as bright or empty and would show as steps in the overlaps. As for a map,
@@ -484,7 +503,13 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
         sref = max(float(np.percentile(l[c], 99)) if c.any() else 0.0 for l, c in zip(levels, covs))
         if sref > 0:
             weights = [weights[i] * signal_weight(levels[i], sref, float(escale[i])) for i in range(n)]
-    if n > 1:
+    if n > 1 and all(b is not None for b in bands):
+        # mosaic -a: the channels are combined across the images one by one, so a channel missing in one image can come from another
+        scales = [(escale[i] * g[i]).astype(np.float32)[:, None, None] for i in range(n)]
+        linear, cov = blend_bands(bands, scales, shifts, fields, cosems, escale, min(cfg.limb_cos, ALL_MIN_COS))
+        three = np.logical_or.reduce(covs)
+        log(f"mosaic: {int((cov & ~three).sum())} px completed with a channel from another image")
+    elif n > 1:
         linear, cov = multiband_blend(lins, covs, weights)
     else:
         cov = weights[0] > 0
