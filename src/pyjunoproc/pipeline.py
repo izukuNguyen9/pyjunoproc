@@ -192,7 +192,7 @@ def process_image(raw_path, meta_path, cfg=None, pointing=None, out_path=None, g
             raise ValueError("the cylindrical map is rendered with the forward splat only (render='splat')")
         force = proj
         if grid is not None:
-            force = (dict(kind="polar", pole=grid["pole"], lon0=grid["lon_ref"]) if grid.get("proj") == "polar" else dict(kind="cyl"))
+            force = (dict(kind="polar", pole=grid["pole"], lon0=grid["lon_ref"]) if grid.get("proj") == "polar" else dict(kind="cyl", kx=grid.get("kx", 1.0)))
         geo = MapGeo.build(pointing, ets, cfg, force=force, target=md.target)
         r_out = SWAP_YZ.T
         if grid is not None:
@@ -206,10 +206,10 @@ def process_image(raw_path, meta_path, cfg=None, pointing=None, out_path=None, g
                 b = geo.full_extent() if cfg.all_data else geo.bbox
                 return dict(geo.proj, **({"x": b["x"], "y": b["y"]} if geo.proj["kind"] == "polar" else
                                          {"lon_c": b["lon_c"], "dlon": b["dlon"], "lat": b["lat"]}),
-                            deg_px=natural[0] if natural else None, stats=geo.stats, pj=md.pj, target=md.target, exposure_ms=md.exposure_ms)
+                            deg_px=natural[0] if natural else None, res_deg=geo.resolution(), stats=geo.stats, pj=md.pj, target=md.target, exposure_ms=md.exposure_ms)
             long_px = max(64, int(round(fit[1]))) if fit else max(cfg.width, cfg.height)     # a map is never made finer than the camera can give
             (xa, xb), (ya, yb) = ((b["x"], b["y"]) if geo.proj["kind"] == "polar" else (b["dlon"], b["lat"]))
-            span_lon, span_lat = (xb - xa) * 1.04, (yb - ya) * 1.04
+            span_lon, span_lat = (xb - xa) * geo.proj.get("kx", 1.0) * 1.04, (yb - ya) * 1.04
             w, h = ((long_px, max(64, int(round(long_px * span_lat / span_lon)))) if span_lon >= span_lat
                     else (max(64, int(round(long_px * span_lon / span_lat))), long_px))
         req_long = max(cfg.width, cfg.height)
@@ -502,7 +502,9 @@ def process_image(raw_path, meta_path, cfg=None, pointing=None, out_path=None, g
                 log(f"map: polar canvas {cov.shape[1]}x{cov.shape[0]} px, pole at the centre")
             else:
                 lon0, lat0 = info["map"]["lon"][0], info["map"]["lat"][1]
-                info["map"] = dict(lon=(lon0 + x0 * d, lon0 + x1 * d), lat=(max(-90.0, lat0 - y1 * d), min(90.0, lat0 - y0 * d)), deg_per_px=d)
+                kx = info["map"].get("aspect", 1.0)
+                info["map"] = dict(lon=(lon0 + x0 * d / kx, lon0 + x1 * d / kx), lat=(max(-90.0, lat0 - y1 * d), min(90.0, lat0 - y0 * d)),
+                                   deg_per_px=d, aspect=kx)
                 linear, cov = linear[:, y0:y1, x0:x1], cov[y0:y1, x0:x1]
                 log(f"map: cropped to the data, {x1 - x0}x{y1 - y0} px")
             if req_long:                                # the map is built at the scale the camera can give; -w / -H set the size of the result

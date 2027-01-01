@@ -252,13 +252,21 @@ class MapGeo:
         xs, ys, sps = [], [], []
         lons = np.radians(np.concatenate([f[0][f[3]] for f in self._frames]))
         c = float(np.degrees(np.arctan2(np.sin(lons).mean(), np.cos(lons).mean())))       # circular mean longitude
+        kx = 1.0
+        if not polar:
+            if "kx" not in self.proj:                           # from this image's data; a mosaic passes one for all its images
+                use = [hit & (ce > self.min_cos) for _, _, ce, hit in self._frames]
+                la = np.concatenate([f[1][u] for f, u in zip(self._frames, use)])
+                rel = _wrap360(np.concatenate([f[0][u] for f, u in zip(self._frames, use)]) - c)
+                self.proj["kx"] = map_aspect(la.min(), la.max(), rel.max() - rel.min()) if la.size else 1.0
+            kx = self.proj["kx"]
         for lo, la, ce, hit in self._frames:
             if polar:
                 x, y = polar_xy(lo, la, proj["pole"], proj["lon0"])
                 def dx(d): return d
             else:
                 x, y = _wrap360(lo - c), la
-                def dx(d): return _wrap360(d)
+                def dx(d): return kx * _wrap360(d)                      # distances in map units
             with np.errstate(invalid="ignore"):
                 ex = np.hypot(dx(np.diff(x, axis=1)), np.diff(y, axis=1)) / sx
                 ey = np.hypot(dx(np.diff(x, axis=0)), np.diff(y, axis=0)) / sy
@@ -277,6 +285,13 @@ class MapGeo:
         stretched up to MAP_MAX_STRETCH times its size at the sub-point, and at a coarse scale up to MAP_DENSE_LIMIT map pixels."""
         native = float(np.degrees(IFOV_RAD * max(self.alt_km, 1.0) / self.radii[0]))
         return max(self.stretch * native, MAP_DENSE_LIMIT * deg)
+
+    def resolution(self):
+        """Typical distance (degrees of map) between neighbouring camera samples of the usable data: the median over the samples, so it
+        follows what the image really resolves, not only its finest spot below the spacecraft."""
+        sp = self._pts[2]
+        good = (sp > 0) & (sp < self.usable_limit(0.0))
+        return float(np.median(sp[good])) if good.any() else None
 
     def full_extent(self):
         """Bounding box of all data within the stretch limit (independent of the map scale)."""
@@ -305,7 +320,7 @@ class MapGeo:
             lo0, lo1, la0, la1 = rel[good].min(), rel[good].max(), la[good].min(), la[good].max()
             if self.proj["kind"] == "polar":                  # the pole stays at the centre of a square canvas
                 r = max(abs(lo0), abs(lo1), abs(la0), abs(la1)); lo0, lo1, la0, la1 = -r, r, -r, r
-            span = max(lo1 - lo0, la1 - la0) * pad
+            span = max((lo1 - lo0) * self.proj.get("kx", 1.0), la1 - la0) * pad
             if span / deg <= long_px:
                 best = (deg, lo0, lo1, la0, la1, span / deg)
                 break
@@ -320,6 +335,15 @@ class MapGeo:
         return deg, used
 
 
+def map_aspect(lat0, lat1, lon_span):
+    """East-west scale of a flat map relative to its north-south scale. A regional map is drawn true to shape at its middle latitude,
+    cos(latitude) narrower than plate carree, which takes much of the sideways stretching out of high latitudes; a map that goes round
+    (most of) the planet keeps 1."""
+    if lon_span >= 300.0:
+        return 1.0
+    return max(float(np.cos(np.radians(0.5 * (lat0 + lat1)))), 0.5)
+
+
 class MapLens:
     """Flat planetographic map (equirectangular, north up, east longitude to the right) or, near a pole, a polar stereographic map,
     fitted to the part of Jupiter the image saw.
@@ -332,13 +356,14 @@ class MapLens:
         self.geo, self.w, self.h = geo, int(width), int(height)
         self.proj = geo.proj
         self.polar = self.proj["kind"] == "polar"
+        self.kx = 1.0 if self.polar else self.proj.get("kx", 1.0)
         if self.polar:
             b = geo.bbox or dict(x=(0.0, 1.0), y=(0.0, 1.0))
             xs, ys = (b["x"][1] - b["x"][0]) * (1 + 2 * pad), (b["y"][1] - b["y"][0]) * (1 + 2 * pad)
             self.lon_c, self.lat_c = 0.5 * (b["x"][0] + b["x"][1]), 0.5 * (b["y"][0] + b["y"][1])
         else:
             b = geo.bbox or dict(lon_c=0.0, dlon=(0.0, 1.0), lat=(0.0, 1.0))
-            xs, ys = (b["dlon"][1] - b["dlon"][0]) * (1 + 2 * pad), (b["lat"][1] - b["lat"][0]) * (1 + 2 * pad)
+            xs, ys = (b["dlon"][1] - b["dlon"][0]) * self.kx * (1 + 2 * pad), (b["lat"][1] - b["lat"][0]) * (1 + 2 * pad)
             self.lon_c = b["lon_c"] + 0.5 * (b["dlon"][0] + b["dlon"][1])          # map centre
             self.lat_c = 0.5 * (b["lat"][0] + b["lat"][1])
         self.deg_px = max(xs / self.w, ys / self.h)
@@ -351,7 +376,8 @@ class MapLens:
         if self.polar:
             return dict(proj="polar", pole=self.proj["pole"], lon_ref=self.proj["lon0"], x=(self.lon_c - hw, self.lon_c + hw),
                         y=(self.lat_c - hh, self.lat_c + hh), deg_per_px=self.deg_px)
-        return dict(lon=(self.lon_c - hw, self.lon_c + hw), lat=(self.lat_c - hh, self.lat_c + hh), deg_per_px=self.deg_px)
+        return dict(lon=(self.lon_c - hw / self.kx, self.lon_c + hw / self.kx), lat=(self.lat_c - hh, self.lat_c + hh), deg_per_px=self.deg_px,
+                    aspect=self.kx)
 
     def forward(self, d, t=0, emission=False):
         g = self.geo
@@ -363,7 +389,7 @@ class MapLens:
             Y = np.where(hit, (self.lat_c - py) / self.deg_px + 0.5 * self.h, np.nan)
         else:
             rel = (lon - self.lon_c + 180.0) % 360.0 - 180.0
-            X = np.where(hit, rel / self.deg_px + 0.5 * self.w, np.nan)
+            X = np.where(hit, rel * self.kx / self.deg_px + 0.5 * self.w, np.nan)
             Y = np.where(hit, (self.lat_c - lat) / self.deg_px + 0.5 * self.h, np.nan)
         if emission:
             return X, Y, g.cos_emission(P, t)
