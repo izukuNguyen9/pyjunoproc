@@ -92,9 +92,10 @@ latitudes are stretched less (a degree of longitude is then drawn narrower than 
 a polar projection on their own. Detail cannot exceed what the
 camera recorded: asking for a larger size only adds pixels.
 
-**Mosaics** combine images of one perijove. The size of a mosaic map follows the resolution of its images (up to 6000 px); `-w`
-sets it. Add `-a` to include the data near the limb and the poles, which is smeared and dim but covers
-more. For a moon, or any view you do not want as a map, use `mosaic -l fisheye`; this works best with images taken from far away.
+**Mosaics** combine images of one perijove. The size of a mosaic map follows the resolution of its images, up to 6000 px and to
+what fits in memory (more images give a smaller map; the log says when this happens); `-w` sets it. Add `-a` to include the data
+near the limb and the poles, which is smeared and dim but covers more. For a moon, or any view you do not want as a map, use
+`mosaic -l fisheye`; this works best with images taken from far away.
 
 **Moons** need one extra file for good results: a `jup*.bsp` satellite ephemeris from NAIF's
 [`generic_kernels/spk/satellites`](https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/satellites/), placed in `kernels/spk/`. It is

@@ -18,6 +18,7 @@ from ._blur import extend_valid, enlarge
 from .pipeline import process_image, stretch
 
 OVERLAP_MIN_PX = 1500          # smallest overlap used to match brightness
+EMISSION_ROWS = 256
 SHIFT_MIN_PX = 4000            # smallest overlap used to measure a shift
 SHIFT_APPLY_PX = 0.4           # a shift smaller than this (map pixels) is left alone
 SHIFT_WARN_PX = 6.0            # images that disagree by more than this probably have a pointing or kernel problem
@@ -40,20 +41,26 @@ def cos_emission_grid(view):
     """Cosine of the emission angle at every pixel of the grid, seen from the spacecraft position the image was taken from."""
     w, h = view["w"], view["h"]
     pj = view.get("proj") or {}
-    if pj.get("kind") == "polar":
-        X, Y = np.meshgrid(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"], view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"])
-        LON, LAT = (np.radians(v) for v in polar_lonlat(X, Y, pj["pole"], pj["lon0"]))
+    polar = pj.get("kind") == "polar"
+    if polar:
+        xs = view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"]
+        ys = view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"]
     else:
-        lon = np.radians(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"] / pj.get("kx", 1.0))
-        lat = np.radians(view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"])
-        LON, LAT = np.meshgrid(lon, lat)
+        xs = np.radians(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"] / pj.get("kx", 1.0))
+        ys = np.radians(view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"])
     a, _, c = view["radii"]; e2 = 1.0 - (c / a) ** 2
-    cl, sl = np.cos(LAT), np.sin(LAT)
-    N = a / np.sqrt(1.0 - e2 * sl ** 2)
-    n = np.stack([cl * np.cos(LON), cl * np.sin(LON), sl])                        # geodetic normal
-    P = np.stack([N * n[0], N * n[1], (1.0 - e2) * N * n[2]])
-    v = np.asarray(view["o_bf"])[:, None, None] - P
-    return ((n * v).sum(0) / np.maximum(np.sqrt((v * v).sum(0)), 1e-9)).astype(np.float32)
+    o = np.asarray(view["o_bf"])[:, None, None]
+    out = np.empty((h, w), np.float32)
+    for y0 in range(0, h, EMISSION_ROWS):                              # a band of rows at a time: the vectors need ~200 bytes per pixel
+        X, Y = np.meshgrid(xs, ys[y0:y0 + EMISSION_ROWS])
+        LON, LAT = (np.radians(v) for v in polar_lonlat(X, Y, pj["pole"], pj["lon0"])) if polar else (X, Y)
+        cl, sl = np.cos(LAT), np.sin(LAT)
+        N = a / np.sqrt(1.0 - e2 * sl ** 2)
+        n = np.stack([cl * np.cos(LON), cl * np.sin(LON), sl])                        # geodetic normal
+        P = np.stack([N * n[0], N * n[1], (1.0 - e2) * N * n[2]])
+        v = o - P
+        out[y0:y0 + EMISSION_ROWS] = (n * v).sum(0) / np.maximum(np.sqrt((v * v).sum(0)), 1e-9)
+    return out
 
 
 def _lon_union(plans):
@@ -85,6 +92,33 @@ def decide_projection(plans):
 MAP_AUTO_MAX_PX = 6000      # longest side of a mosaic whose size follows the data (memory and time grow with its area)
 
 
+# Measured peak memory of a map mosaic, in bytes per grid pixel: a fixed part for the image being processed and the final blend, plus what
+# is kept of every image. The size that follows the data is limited so that the total stays within MAP_MEMORY_BYTES.
+BYTES_PER_PX = 150
+BYTES_PER_PX_IMAGE = 75
+MAP_MEMORY_BYTES = 8e9          # fits the free Google Colab machine (12.7 GB)
+MAP_MEMORY_SHARE = 0.7          # of the memory that is free right now, when that is less
+
+
+def _available_memory():
+    """Free memory in bytes (Linux), or None where it cannot be read."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) * 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _max_pixels(n_images):
+    """Most grid pixels a mosaic of `n_images` images gets when its size follows the data."""
+    free = _available_memory()
+    budget = MAP_MEMORY_BYTES if free is None else min(MAP_MEMORY_BYTES, MAP_MEMORY_SHARE * free)
+    return budget / (BYTES_PER_PX + BYTES_PER_PX_IMAGE * n_images)
+
+
 def _grid_scale(plans, auto):
     """Degrees per pixel before the size limit: the median natural (finest) scale of the images; with `auto` no finer than what their data
     typically resolve, so the size of the map follows the data."""
@@ -95,15 +129,18 @@ def _grid_scale(plans, auto):
     return deg
 
 
-def plan_grid(plans, long_px, auto=False, kx=1.0):
+def plan_grid(plans, long_px, auto=False, kx=1.0, max_px=None):
     """Common grid of the mosaic from the per-image plans: the union of the usable data, at the median natural scale of the images
-    (or coarser if the union does not fit into `long_px`). The plans share one projection (see decide_projection)."""
+    (or coarser if the union does not fit into `long_px`, or into `max_px` pixels in all). The plans share one projection (see
+    decide_projection)."""
     if plans[0]["kind"] == "polar":
         r = max(max(abs(p["x"][0]), p["x"][1], abs(p["y"][0]), p["y"][1]) for p in plans)          # a square canvas centred on the pole
         x0, x1, y0, y1 = -r, r, -r, r
         deg = _grid_scale(plans, auto)
         pad = 1.12
         deg = max(deg, max(x1 - x0, y1 - y0) * pad / long_px)
+        if max_px:
+            deg = max(deg, max(x1 - x0, y1 - y0) * pad / np.sqrt(max_px))
         w = max(64, int(np.ceil((x1 - x0) * pad / deg))); h = max(64, int(np.ceil((y1 - y0) * pad / deg)))
         return dict(lon_c=0.5 * (x0 + x1), lat_c=0.5 * (y0 + y1), deg_px=deg, w=w, h=h, proj="polar", pole=plans[0]["pole"],
                     lon_ref=plans[0]["lon0"]), None
@@ -116,6 +153,8 @@ def plan_grid(plans, long_px, auto=False, kx=1.0):
     deg = _grid_scale(plans, auto)
     pad = 1.12
     deg = max(deg, max((hi - lo) * kx, la1 - la0) * pad / long_px)
+    if max_px:
+        deg = max(deg, float(np.sqrt((hi - lo) * kx * (la1 - la0) / max_px)) * pad)
     w = max(64, int(np.ceil((hi - lo) * kx * pad / deg))); h = max(64, int(np.ceil((la1 - la0) * pad / deg)))
     return dict(lon_c=C + 0.5 * (lo + hi), lat_c=0.5 * (la0 + la1), deg_px=deg, w=w, h=h, kx=kx), note
 
@@ -236,36 +275,54 @@ def gain_fields(lins, covs, cosems, log, order=2, points=60000):
 
 def multiband_blend(lins, covs, ws, levels=None):
     """Blend the images band by band (Laplacian pyramid): the fine detail changes from one image to the next over a few pixels, the coarse
-    brightness over a wide zone, so a leftover difference in brightness or tint does not show as a seam. Returns (linear (3,H,W), coverage)."""
+    brightness over a wide zone, so a leftover difference in brightness or tint does not show as a seam. Returns (linear (3,H,W), coverage).
+    The pyramid of one image is built, added to the sum and dropped before the next one, so the memory does not grow with the number of
+    images. `lins` may also hold a single channel each, (1,H,W)."""
     n = len(lins)
     H, W = covs[0].shape
+    C = lins[0].shape[0]
+
+    def down(x):
+        y = cv2.pyrDown(x)
+        return y.reshape(y.shape[0], y.shape[1], C)                  # OpenCV drops the last axis of a single channel
+
+    def up(x, w, h):
+        return cv2.pyrUp(x, dstsize=(w, h)).reshape(h, w, C)
     L = int(levels or np.clip(np.floor(np.log2(min(H, W) / 24.0)), 1, 7))
-    E, Wt = [], []
-    for i in range(n):
-        c = covs[i].astype(np.float32)
-        nums = [np.ascontiguousarray(np.moveaxis(lins[i] * c[None], 0, -1), np.float32)]
-        cs, wp = [c], [ws[i].astype(np.float32)]
+
+    def weights_of(i):
+        cs, wp = [covs[i].astype(np.float32)], [ws[i].astype(np.float32)]
         for _ in range(L):
-            nums.append(cv2.pyrDown(nums[-1])); cs.append(cv2.pyrDown(cs[-1])); wp.append(cv2.pyrDown(wp[-1]))
-        Ei, Wi = [], []
+            cs.append(cv2.pyrDown(cs[-1])); wp.append(cv2.pyrDown(wp[-1]))
+        return cs, [w_ * (c > 0.02).astype(np.float32) for w_, c in zip(wp, cs)]
+
+    tot = None
+    for i in range(n):
+        wp = weights_of(i)[1]
+        tot = wp if tot is None else [t + w_ for t, w_ in zip(tot, wp)]
+    acc = [np.zeros(t.shape + (C,), np.float32) for t in tot]
+    for i in range(n):
+        cs, wp = weights_of(i)
+        nums = [np.ascontiguousarray(np.moveaxis(lins[i] * cs[0][None], 0, -1), np.float32)]
+        for _ in range(L):
+            nums.append(down(nums[-1]))
+        for k in range(L + 1):                                      # in place: weighted sum -> value, zero where there is none
+            nums[k] /= np.maximum(cs[k], 1e-3)[..., None]
+            nums[k] *= (cs[k] > 0.02)[..., None]
         for k in range(L + 1):
-            ok = (cs[k] > 0.02).astype(np.float32)
-            Ei.append(nums[k] / np.maximum(cs[k], 1e-3)[..., None] * ok[..., None]); Wi.append(wp[k] * ok)
-        E.append(Ei); Wt.append(Wi)
+            h, w = nums[k].shape[:2]
+            band = nums[k] if k == L else nums[k] - up(nums[k + 1], w, h)
+            band *= (wp[k] / np.maximum(tot[k], 1e-9))[..., None]
+            acc[k] += band
     out = None
     for k in range(L, -1, -1):
-        h, w = E[0][k].shape[:2]
-        tot = sum(Wt[i][k] for i in range(n))
-        blend = np.zeros((h, w, 3), np.float32)
-        for i in range(n):
-            band = E[i][k] if k == L else E[i][k] - cv2.pyrUp(E[i][k + 1], dstsize=(w, h))
-            blend += band * (Wt[i][k] / np.maximum(tot, 1e-9))[..., None]
-        blend *= (tot > 1e-9)[..., None]
-        out = blend if out is None else cv2.pyrUp(out, dstsize=(w, h)) + blend
-    den0 = sum(ws)
-    cov = den0 > 0
-    linear = np.moveaxis(out, -1, 0) * cov[None]
-    return np.ascontiguousarray(linear, np.float32), cov
+        h, w = tot[k].shape
+        acc[k] *= (tot[k] > 1e-9)[..., None]
+        out = acc[k] if out is None else up(out, w, h) + acc[k]
+        acc[k] = None
+    cov = sum(ws) > 0
+    out *= cov[..., None]
+    return np.ascontiguousarray(np.moveaxis(out, -1, 0), np.float32), cov
 
 
 def blend_bands(bands, scales, shifts, fields, cosems, escale, min_cos):
@@ -282,7 +339,7 @@ def blend_bands(bands, scales, shifts, fields, cosems, escale, min_cos):
                 own = _shift_image(own.astype(np.uint8), shifts[i], cv2.INTER_NEAREST) > 0
             if fields[i] is not None:
                 lin = lin * fields[i]
-            lins.append(np.repeat((lin * own)[None], 3, axis=0).astype(np.float32)); covs.append(own)
+            lins.append((lin * own)[None].astype(np.float32)); covs.append(own)
         levels = [cv2.GaussianBlur(l[0], (0, 0), 3.0) / (scales[i][c] * (fields[i] if fields[i] is not None else 1.0))
                   for i, l in enumerate(lins)]
         ref = max(float(np.percentile(l[k], 99)) if k.any() else 0.0 for l, k in zip(levels, covs))
@@ -433,10 +490,18 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
             log(f"mosaic: polar stereographic projection, {'north' if common['pole'] > 0 else 'south'} pole (most of the data lie poleward of "
                 f"{POLAR_LAT:.0f} deg), reference longitude {common['lon0']:.1f} deg")
         auto = not cfg.map_size_given and (cfg.width, cfg.height) == (Config.width, Config.height)
-        grid, note = plan_grid(plans, MAP_AUTO_MAX_PX if auto else max(cfg.width, cfg.height), auto, common.get("kx", 1.0))
+        long_px = MAP_AUTO_MAX_PX if auto else max(cfg.width, cfg.height)
+        max_px = _max_pixels(len(plans))
+        grid, note = plan_grid(plans, long_px, auto, common.get("kx", 1.0), max_px if auto else None)
         if note:
             warn(note)
         log(f"mosaic: grid {grid['w']}x{grid['h']} px, {grid['deg_px']:.4f} deg/px")
+        if auto:
+            full = plan_grid(plans, long_px, auto, common.get("kx", 1.0))[0]
+            if full["w"] * full["h"] > 1.01 * grid["w"] * grid["h"]:
+                log(f"mosaic: grid reduced from {full['w']}x{full['h']} px to fit the memory of this machine (-w sets the size)")
+        elif grid["w"] * grid["h"] > 1.2 * max_px:
+            warn(f"a {grid['w']}x{grid['h']} px mosaic of {len(plans)} images may run out of memory: use a smaller -w")
         vw = None
 
     lins, covs, cosems, exposures, views, infos, bands = [], [], [], [], [], [], []
@@ -507,6 +572,8 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
             log(f"mosaic: registration: largest pair shift {before:.2f} -> {after:.2f} px")
         else:
             warn(f"the measured shifts (up to {before:.2f} px) could not be corrected consistently: left as they are")
+        tl = tc = best = cur = None
+    orig_l = orig_c = orig_k = None
     seam_g = _seam(lins, None, np.ones(n), covs)
     fields = gain_fields(lins, covs, cosems, log) if n > 1 else [None] * n
     pre_field = [l_ for l_ in lins]
@@ -517,6 +584,7 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
     if n > 1 and seam1 is not None and seam_g is not None and seam1 > seam_g + 5e-4:        # the smooth correction must make the overlaps agree better
         log(f"mosaic: the smooth brightness correction would make the overlaps differ more ({100 * seam_g:.1f}% -> {100 * seam1:.1f}%): not used")
         lins, fields, seam1 = pre_field, [None] * n, seam_g
+    pre_field = None
     weights = [_weights(covs[i], cosems[i], min(cfg.limb_cos, ALL_MIN_COS) if cfg.all_data else cfg.limb_cos) for i in range(n)]
     if n > 1:
         # the signal each image collected (before the brightness matching) decides how much it weighs where images overlap
@@ -528,8 +596,9 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
     if n > 1 and all(b is not None for b in bands):
         # mosaic -a: the channels are combined across the images one by one, so a channel missing in one image can come from another
         scales = [(escale[i] * g[i]).astype(np.float32)[:, None, None] for i in range(n)]
-        linear, cov = blend_bands(bands, scales, shifts, fields, cosems, escale, min(cfg.limb_cos, ALL_MIN_COS))
         three = np.logical_or.reduce(covs)
+        lins = lums = levels = weights = None
+        linear, cov = blend_bands(bands, scales, shifts, fields, cosems, escale, min(cfg.limb_cos, ALL_MIN_COS))
         log(f"mosaic: {int((cov & ~three).sum())} px completed with a channel from another image")
     elif n > 1:
         linear, cov = multiband_blend(lins, covs, weights)

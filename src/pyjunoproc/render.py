@@ -5,6 +5,8 @@ splat   forward mapping: every framelet pixel is projected through the camera + 
 inverse each output pixel is traced back to the framelet and sampled bilinearly (after a Gaussian prefilter
         when the output is coarser than the camera). Identical sampling kernel for all three channels.
 Both use the same per-channel time (dt_*) and pixel (dx_*, dy_*) knobs and the same edge feathering."""
+import threading
+
 from . import parallax
 from ._log import stderr_log
 import numpy as np
@@ -30,6 +32,19 @@ def _feather(x, y, cfg):
     return np.where(inside, np.clip((dx + 1.0) / f, 0.0, 1.0) * np.clip((dy + 1.0) / f, 0.0, 1.0), 0.0)
 
 
+def _add_at(num, den, idx, wv, w):
+    """num[idx] += wv, den[idx] += w (repeated indices add up), using temporary memory only for the index range touched, not for the
+    whole image: a strip covers a small part of a large map."""
+    if idx.size == 0:
+        return
+    lo = int(idx.min())
+    idx = idx - lo
+    n = np.bincount(idx, weights=wv)
+    num[lo:lo + n.size] += n
+    n = np.bincount(idx, weights=w)
+    den[lo:lo + n.size] += n
+
+
 def _accumulate_numpy(num, den, W, H, X, Y, val, wgt, wrap_x):
     ok0 = np.isfinite(X) & np.isfinite(Y) & (wgt > 0)
     X, Y, val, wgt = X[ok0], Y[ok0], val[ok0], wgt[ok0]
@@ -44,8 +59,7 @@ def _accumulate_numpy(num, den, W, H, X, Y, val, wgt, wrap_x):
         ok = (xi >= 0) & (xi < W) & (yi >= 0) & (yi < H)
         idx = yi[ok] * W + xi[ok]
         w = ww[ok] * wgt[ok]
-        num += np.bincount(idx, weights=w * val[ok], minlength=W * H)
-        den += np.bincount(idx, weights=w, minlength=W * H)
+        _add_at(num, den, idx, w * val[ok], w)
 
 
 try:                                    # optional accelerator (numba)
@@ -103,7 +117,7 @@ def _sample_spacing(X, Y):
     return np.where(np.isfinite(sp), sp, np.inf)
 
 
-def _accumulate_wide(num, den, W, H, X, Y, val, wgt, rad, wrap_x, chunk=3_000_000):
+def _accumulate_wide(num, den, W, H, X, Y, val, wgt, rad, wrap_x, chunk=1_500_000):
     """Tent splat with a half-width `rad` (> 1 output pixel) per sample. A tent as wide as the local sample spacing covers the map without
     holes and the neighbouring tents add up to one, so data seen at a grazing angle fill their area smoothly (lower resolution, no gaps)
     instead of being dropped or leaving a moire of holes. rad = 1 is the bilinear splat of _accumulate. All offsets of a sample group are
@@ -114,6 +128,15 @@ def _accumulate_wide(num, den, W, H, X, Y, val, wgt, rad, wrap_x, chunk=3_000_00
     X, Y, val, wgt, rad = X[ok0], Y[ok0], val[ok0], wgt[ok0], rad[ok0]
     kk = np.ceil(rad).astype(np.int64)
     idx_all, w_all, wv_all = [], [], []
+    held = 0
+
+    def flush():                                  # the offsets of many wide samples add up to gigabytes: add them in portions
+        nonlocal held
+        if idx_all:
+            _add_at(num, den, np.concatenate(idx_all), np.concatenate(wv_all), np.concatenate(w_all))
+        idx_all.clear(); w_all.clear(); wv_all.clear()
+        held = 0
+
     for k in range(2, int(kk.max()) + 1):
         sel = np.nonzero(kk == k)[0]
         if sel.size == 0:
@@ -135,10 +158,10 @@ def _accumulate_wide(num, den, W, H, X, Y, val, wgt, rad, wrap_x, chunk=3_000_00
             m = w > 0
             vv = np.broadcast_to(val[g][:, None, None], w.shape)[m]
             idx_all.append(idx[m]); w_all.append(w[m]); wv_all.append(w[m] * vv)
-    if idx_all:
-        idx = np.concatenate(idx_all)
-        num += np.bincount(idx, weights=np.concatenate(wv_all), minlength=W * H)
-        den += np.bincount(idx, weights=np.concatenate(w_all), minlength=W * H)
+            held += idx_all[-1].size
+            if held >= chunk:
+                flush()
+    flush()
 
 
 def _fill_map_holes(num, den, W, H, sigmas=(1.0, 2.0), support=0.45):
@@ -146,8 +169,15 @@ def _fill_map_holes(num, den, W, H, sigmas=(1.0, 2.0), support=0.45):
     pixel is smaller than a camera pixel there). Holes that are surrounded by data (at least `support` of their neighbourhood) are
     filled with the weighted mean of that neighbourhood; the outline of the data does not grow by more than about a pixel."""
     import cv2
-    n = num.reshape(H, W).astype(np.float32)
-    d = den.reshape(H, W).astype(np.float32)
+    n2, d2 = num.reshape(H, W), den.reshape(H, W)                   # views: the result is written back into num and den
+    has = d2 > 1e-9
+    rows, cols = np.nonzero(has.any(1))[0], np.nonzero(has.any(0))[0]
+    if rows.size == 0:
+        return
+    pad = 32                                                        # more than both blurs reach, so the window changes nothing
+    win = (slice(max(0, rows[0] - pad), rows[-1] + 1 + pad), slice(max(0, cols[0] - pad), cols[-1] + 1 + pad))
+    n = n2[win].astype(np.float32)
+    d = d2[win].astype(np.float32)
     for sg in sigmas:
         has = d > 1e-9
         hole = ~has
@@ -161,7 +191,8 @@ def _fill_map_holes(num, den, W, H, sigmas=(1.0, 2.0), support=0.45):
         scale = mean_w / np.maximum(bd, 1e-12)
         n = np.where(fill, bn * scale, n)                                       # num = value * weight with the neighbours' mean weight
         d = np.where(fill, mean_w, d)
-    return n.ravel().astype(np.float64), d.ravel().astype(np.float64)
+    n2[win] = n
+    d2[win] = d
 
 
 def render_splat(strips, ets, pointing, r_out, lens, cfg, W, H, log=stderr_log, shifts=None, step=1, frame_xf=None, extra=None):
@@ -173,7 +204,9 @@ def render_splat(strips, ets, pointing, r_out, lens, cfg, W, H, log=stderr_log, 
     gx, gy = np.meshgrid(xs, ys)
     wgt = _feather(gx, gy, cfg).ravel()
     out = np.zeros((3, H * W)); cov = np.zeros(H * W, dtype=bool)
+    wts = np.zeros((3, H * W), np.float32)                # filled by work(): one row per channel
     wrap = getattr(lens, "wraps_x", False)
+    fill_lock = threading.Lock()                          # the hole filling needs several map-sized arrays: one channel at a time
     is_map = getattr(lens, "is_map", False)
     # rotations first and serially: the SPICE pointing function is not thread-safe
     rts = {nm: [frame_to_output(pointing(et + getattr(cfg, f"dt_{nm}")), r_out) for et in ets] for nm in names}
@@ -211,11 +244,13 @@ def render_splat(strips, ets, pointing, r_out, lens, cfg, W, H, log=stderr_log, 
                     _accumulate_wide(num, den, W, H, X[wide], Y[wide], val[wide], w_t[wide], spv[wide], wrap)
                     w_t = np.where(wide, 0.0, w_t)
             _accumulate(num, den, W, H, X, Y, val, w_t, wrap)
-        if getattr(lens, "is_map", False):
-            num, den = _fill_map_holes(num, den, W, H)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            res = np.where(den > 0, num / den, 0.0)
-        return s, res, den > 0, den
+        with fill_lock:
+            if getattr(lens, "is_map", False):
+                _fill_map_holes(num, den, W, H)
+            has = den > 0
+            np.divide(num, den, out=out[2 - s], where=has)           # out starts as zeros
+            wts[2 - s] = den
+        return s, has
 
     if getattr(cfg, "threads", 3) > 1:
         from concurrent.futures import ThreadPoolExecutor
@@ -223,10 +258,7 @@ def render_splat(strips, ets, pointing, r_out, lens, cfg, W, H, log=stderr_log, 
             results = list(ex.map(work, range(3)))
     else:
         results = [work(s) for s in range(3)]
-    wts = np.zeros((3, H * W), np.float32)
-    for s, res, has, den in results:
-        out[2 - s] = res
-        wts[2 - s] = den
+    for s, has in results:
         cov |= has
         log(f"  channel {names[s]}: coverage {100.0 * has.mean():.1f}%")
     if extra is not None:

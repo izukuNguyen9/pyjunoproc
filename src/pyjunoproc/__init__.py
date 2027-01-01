@@ -3,5 +3,5 @@ from .config import Config
 from .pipeline import process_image
 from .diagnostics import channel_shift
 
-__version__ = "0.9.26"
+__version__ = "0.9.27"
 __all__ = ["Config", "process_image", "channel_shift"]
