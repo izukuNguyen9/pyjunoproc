@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyjunoproc"
-version = "0.9.24"
+version = "0.9.26"
 description = "JunoCam image processing: a Python port of kmgill/junocam_processing, with a command-line tool"
 readme = "README.md"
 license = {text = "MIT"}

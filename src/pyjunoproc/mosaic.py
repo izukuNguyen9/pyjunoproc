@@ -11,7 +11,8 @@ import cv2
 from dataclasses import dataclass, replace as _replace
 
 from ._log import stderr_log
-from .geometry import ALL_MIN_COS, MAP_MIN_COS_EMISSION, POLAR_LAT, POLAR_LON_REF, POLAR_SHARE, polar_lonlat
+from .config import Config
+from .geometry import ALL_MIN_COS, map_aspect, MAP_MIN_COS_EMISSION, POLAR_LAT, POLAR_LON_REF, POLAR_SHARE, polar_lonlat
 from .framing import tidy_outline
 from ._blur import extend_valid, enlarge
 from .pipeline import process_image, stretch
@@ -43,7 +44,7 @@ def cos_emission_grid(view):
         X, Y = np.meshgrid(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"], view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"])
         LON, LAT = (np.radians(v) for v in polar_lonlat(X, Y, pj["pole"], pj["lon0"]))
     else:
-        lon = np.radians(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"])
+        lon = np.radians(view["lon_c"] + (np.arange(w) - 0.5 * w) * view["deg_px"] / pj.get("kx", 1.0))
         lat = np.radians(view["lat_c"] - (np.arange(h) - 0.5 * h) * view["deg_px"])
         LON, LAT = np.meshgrid(lon, lat)
     a, _, c = view["radii"]; e2 = 1.0 - (c / a) ** 2
@@ -55,6 +56,18 @@ def cos_emission_grid(view):
     return ((n * v).sum(0) / np.maximum(np.sqrt((v * v).sum(0)), 1e-9)).astype(np.float32)
 
 
+def _lon_union(plans):
+    """(lo, hi, centre): the longitudes all the plans cover together, as offsets from their mean centre."""
+    cs = np.radians([p["lon_c"] for p in plans])
+    C = float(np.degrees(np.arctan2(np.sin(cs).mean(), np.cos(cs).mean())))
+    lo, hi = [], []
+    for p in plans:
+        off = _wrap(p["lon_c"] - C)
+        lo.append(off + p["dlon"][0]); hi.append(off + p["dlon"][1])
+    lo, hi = min(lo), max(hi)
+    return lo, hi, C
+
+
 def decide_projection(plans):
     """One projection for all the images: polar stereographic when most of the usable data of all the images lie poleward of
     POLAR_LAT in one hemisphere, else the flat map. For the polar one the reference meridian is the mean longitude of the data."""
@@ -64,39 +77,47 @@ def decide_projection(plans):
     north = float((n * [p["stats"]["north"] for p in plans]).sum() / n.sum())
     south = float((n * [p["stats"]["south"] for p in plans]).sum() / n.sum())
     if max(north, south) < POLAR_SHARE:
-        return dict(kind="cyl")
+        lo, hi, _ = _lon_union(plans)
+        return dict(kind="cyl", kx=map_aspect(min(p["lat"][0] for p in plans), max(p["lat"][1] for p in plans), hi - lo))
     return dict(kind="polar", pole=1 if north >= south else -1, lon0=POLAR_LON_REF)
 
 
-def plan_grid(plans, long_px):
+MAP_AUTO_MAX_PX = 6000      # longest side of a mosaic whose size follows the data (memory and time grow with its area)
+
+
+def _grid_scale(plans, auto):
+    """Degrees per pixel before the size limit: the median natural (finest) scale of the images; with `auto` no finer than what their data
+    typically resolve, so the size of the map follows the data."""
+    deg = float(np.median([p["deg_px"] for p in plans]))
+    if auto:
+        res = [p["res_deg"] for p in plans if p.get("res_deg")]
+        deg = max(deg, float(np.median(res))) if res else deg
+    return deg
+
+
+def plan_grid(plans, long_px, auto=False, kx=1.0):
     """Common grid of the mosaic from the per-image plans: the union of the usable data, at the median natural scale of the images
     (or coarser if the union does not fit into `long_px`). The plans share one projection (see decide_projection)."""
     if plans[0]["kind"] == "polar":
         r = max(max(abs(p["x"][0]), p["x"][1], abs(p["y"][0]), p["y"][1]) for p in plans)          # a square canvas centred on the pole
         x0, x1, y0, y1 = -r, r, -r, r
-        deg = float(np.median([p["deg_px"] for p in plans]))
+        deg = _grid_scale(plans, auto)
         pad = 1.12
         deg = max(deg, max(x1 - x0, y1 - y0) * pad / long_px)
         w = max(64, int(np.ceil((x1 - x0) * pad / deg))); h = max(64, int(np.ceil((y1 - y0) * pad / deg)))
         return dict(lon_c=0.5 * (x0 + x1), lat_c=0.5 * (y0 + y1), deg_px=deg, w=w, h=h, proj="polar", pole=plans[0]["pole"],
                     lon_ref=plans[0]["lon0"]), None
-    cs = np.radians([p["lon_c"] for p in plans])
-    C = float(np.degrees(np.arctan2(np.sin(cs).mean(), np.cos(cs).mean())))
-    lo, hi = [], []
-    for p in plans:
-        off = _wrap(p["lon_c"] - C)
-        lo.append(off + p["dlon"][0]); hi.append(off + p["dlon"][1])
-    lo, hi = min(lo), max(hi)
+    lo, hi, C = _lon_union(plans)
     la0, la1 = min(p["lat"][0] for p in plans), max(p["lat"][1] for p in plans)
     note = None
     if hi - lo > 360.0:
         mid = 0.5 * (hi + lo); lo, hi = mid - 180.0, mid + 180.0
         note = "the images together cover all longitudes: the map is cut at 360 degrees"
-    deg = float(np.median([p["deg_px"] for p in plans]))
+    deg = _grid_scale(plans, auto)
     pad = 1.12
-    deg = max(deg, max(hi - lo, la1 - la0) * pad / long_px)
-    w = max(64, int(np.ceil((hi - lo) * pad / deg))); h = max(64, int(np.ceil((la1 - la0) * pad / deg)))
-    return dict(lon_c=C + 0.5 * (lo + hi), lat_c=0.5 * (la0 + la1), deg_px=deg, w=w, h=h), note
+    deg = max(deg, max((hi - lo) * kx, la1 - la0) * pad / long_px)
+    w = max(64, int(np.ceil((hi - lo) * kx * pad / deg))); h = max(64, int(np.ceil((la1 - la0) * pad / deg)))
+    return dict(lon_c=C + 0.5 * (lo + hi), lat_c=0.5 * (la0 + la1), deg_px=deg, w=w, h=h, kx=kx), note
 
 
 def _weights(cov, cosem, lo=MAP_MIN_COS_EMISSION):
@@ -411,7 +432,8 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
         if common["kind"] == "polar":
             log(f"mosaic: polar stereographic projection, {'north' if common['pole'] > 0 else 'south'} pole (most of the data lie poleward of "
                 f"{POLAR_LAT:.0f} deg), reference longitude {common['lon0']:.1f} deg")
-        grid, note = plan_grid(plans, max(cfg.width, cfg.height))
+        auto = not cfg.map_size_given and (cfg.width, cfg.height) == (Config.width, Config.height)
+        grid, note = plan_grid(plans, MAP_AUTO_MAX_PX if auto else max(cfg.width, cfg.height), auto, common.get("kx", 1.0))
         if note:
             warn(note)
         log(f"mosaic: grid {grid['w']}x{grid['h']} px, {grid['deg_px']:.4f} deg/px")
@@ -547,7 +569,7 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
         ext = dict(proj="view", fov_deg=fov, deg_per_px=d)
         log(f"mosaic: view, field of view {fov:.1f} deg, {x1 - x0}x{y1 - y0} px")
     else:
-        d = grid["deg_px"]; lon0 = grid["lon_c"] - 0.5 * grid["w"] * d; lat0 = grid["lat_c"] + 0.5 * grid["h"] * d
+        d = grid["deg_px"]; kx = grid.get("kx", 1.0); lon0 = grid["lon_c"] - 0.5 * grid["w"] * d / kx; lat0 = grid["lat_c"] + 0.5 * grid["h"] * d
     if view:
         pass
     elif grid.get("proj") == "polar":
@@ -555,7 +577,8 @@ def build_mosaic(jobs, cfg, log=stderr_log, pointings=None, view=False):
                    deg_per_px=d)
         log(f"mosaic: polar stereographic, {d:.5f} deg/px, {x1 - x0}x{y1 - y0} px")
     else:
-        ext = dict(lon=(lon0 + x0 * d, lon0 + x1 * d), lat=(max(-90.0, lat0 - y1 * d), min(90.0, lat0 - y0 * d)), deg_per_px=d)
+        ext = dict(lon=(lon0 + x0 * d / kx, lon0 + x1 * d / kx), lat=(max(-90.0, lat0 - y1 * d), min(90.0, lat0 - y0 * d)), deg_per_px=d,
+                   aspect=kx)
         log(f"mosaic: east longitude {ext['lon'][0]:.2f}..{ext['lon'][1]:.2f}, latitude {ext['lat'][0]:.2f}..{ext['lat'][1]:.2f} deg, {d:.5f} deg/px, "
             f"{x1 - x0}x{y1 - y0} px")
     long_now = max(cov.shape)
