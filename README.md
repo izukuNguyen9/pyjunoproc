@@ -87,10 +87,13 @@ one is explained. Change them from Python, or list them in a JSON file passed to
 
 **Fisheye views** look along the camera axis, so the planet is not necessarily centred. The picture is cut to the planet and any moons.
 
-**Maps** are cropped to the area with data. Close to a pole they switch to a polar projection on their own. Detail cannot exceed what the
+**Maps** are cropped to the area with data. A map of a region is narrowed to its middle latitude, so high
+latitudes are stretched less (a degree of longitude is then drawn narrower than a degree of latitude). Close to a pole maps switch to
+a polar projection on their own. Detail cannot exceed what the
 camera recorded: asking for a larger size only adds pixels.
 
-**Mosaics** combine images of one perijove. Add `-a` to include the data near the limb and the poles, which is smeared and dim but covers
+**Mosaics** combine images of one perijove. The size of a mosaic map follows the resolution of its images (up to 6000 px); `-w`
+sets it. Add `-a` to include the data near the limb and the poles, which is smeared and dim but covers
 more. For a moon, or any view you do not want as a map, use `mosaic -l fisheye`; this works best with images taken from far away.
 
 **Moons** need one extra file for good results: a `jup*.bsp` satellite ephemeris from NAIF's

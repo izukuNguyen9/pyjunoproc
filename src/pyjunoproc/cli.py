@@ -220,6 +220,8 @@ def _config_from_args(a):
         v = getattr(a, f.name, None)
         if v is not None:
             setattr(cfg, f.name, v)
+    if getattr(a, "width", None) is not None or getattr(a, "height", None) is not None:
+        cfg.map_size_given = True
     if getattr(a, "decorrelated", False):
         cfg.stretch = "decorrelated"
     return cfg.validate()

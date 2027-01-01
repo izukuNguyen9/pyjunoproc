@@ -105,6 +105,7 @@ class Config:
     fov: Optional[float] = None          # fisheye field of view, degrees; None = fit the planet (+4%) from the metadata
     width: int = 2048                    # ~ the native JunoCam resolution
     height: int = 2730                   # portrait frame (3:4)
+    map_size_given: bool = False         # a width / height was asked for: a mosaic map keeps to it instead of following its data
     pitch: float = 0.0                   # degrees, positive up (sign handled like kmgill CLI)
     yaw: float = 0.0                     # degrees, positive right
     roll: float = 0.0                    # degrees
